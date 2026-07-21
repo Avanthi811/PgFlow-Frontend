@@ -38,6 +38,11 @@
   @apply bg-slate-950/60 border border-slate-800 focus:border-brand-500 rounded-xl px-4 py-2.5 text-slate-100 placeholder-slate-500 outline-none focus:ring-1 focus:ring-brand-500 transition-all;
 }
 
+.glass-input-icon {
+  @apply bg-slate-950/60 border border-slate-800 focus:border-brand-500 rounded-xl py-2.5 pr-4 text-slate-100 placeholder-slate-500 outline-none focus:ring-1 focus:ring-brand-500 transition-all;
+  padding-left: 2.75rem !important;
+}
+
 /* Text glow */
 .glow-text {
   text-shadow: 0 0 15px rgba(139, 92, 246, 0.3);

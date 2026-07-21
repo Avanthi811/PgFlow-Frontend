@@ -28,7 +28,11 @@ import {
   User,
   Upload,
   ArrowRight,
-  Eye
+  Eye,
+  Mail,
+  Shield,
+  Edit3,
+  KeyRound
 } from 'lucide-react';
 import { Line, Bar, Doughnut } from 'react-chartjs-2';
 import {
@@ -44,6 +48,7 @@ import {
   Legend,
 } from 'chart.js';
 import { api } from './api';
+import { authService } from './services/authService';
 
 // Register Chart.js components
 ChartJS.register(
@@ -73,16 +78,16 @@ const triggerConfetti = async () => {
 
 export default function App() {
   // Session / Authentication state
-  const [session, setSession] = useState(() => {
-    const saved = localStorage.getItem('pgflow_session');
-    return saved ? JSON.parse(saved) : null;
-  });
+  const [session, setSession] = useState(null);
 
-  // Login form state
-  const [loginRole, setLoginRole] = useState('owner'); // 'owner' or 'tenant'
-  const [ownerUsername, setOwnerUsername] = useState('');
-  const [ownerPassword, setOwnerPassword] = useState('');
-  const [tenantPhone, setTenantPhone] = useState('');
+  // Login & Registration form state
+  const [authMode, setAuthMode] = useState('login'); // 'login' or 'register'
+  const [authEmail, setAuthEmail] = useState('');
+  const [authPassword, setAuthPassword] = useState('');
+  const [authName, setAuthName] = useState('');
+  const [authRole, setAuthRole] = useState('user'); // 'user' or 'owner'
+  const [authError, setAuthError] = useState('');
+  const [authSubmitting, setAuthSubmitting] = useState(false);
 
   // App Navigation State (Owner vs. Tenant tabs differ)
   const [activeTab, setActiveTab] = useState('dashboard');
@@ -93,7 +98,7 @@ export default function App() {
   const [tenants, setTenants] = useState([]);
   const [payments, setPayments] = useState([]);
   const [complaints, setComplaints] = useState([]);
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(false);
   const [error, setError] = useState(null);
   
   // Filtering States (Owner only)
@@ -101,8 +106,15 @@ export default function App() {
 
   // Modals & Slideovers
   const [showPgModal, setShowPgModal] = useState(false);
+  const [showEditPgModal, setShowEditPgModal] = useState(false);
+  const [editingPg, setEditingPg] = useState(null);
+  const [pgError, setPgError] = useState('');
   const [showRoomModal, setShowRoomModal] = useState(false);
+  const [showEditRoomModal, setShowEditRoomModal] = useState(false);
+  const [editingRoom, setEditingRoom] = useState(null);
+  const [roomError, setRoomError] = useState('');
   const [showTenantModal, setShowTenantModal] = useState(false);
+  const [tenantError, setTenantError] = useState('');
   const [showComplaintModal, setShowComplaintModal] = useState(false);
   const [showPaymentHistoryModal, setShowPaymentHistoryModal] = useState(false);
   const [selectedTenantForHistory, setSelectedTenantForHistory] = useState(null);
@@ -119,6 +131,47 @@ export default function App() {
   });
   const [tempScreenshotFile, setTempScreenshotFile] = useState(null);
   const [tempScreenshotPreview, setTempScreenshotPreview] = useState(null);
+
+  // Set Password Modal State (First-time tenant login)
+  const [showSetPasswordModal, setShowSetPasswordModal] = useState(false);
+  const [newPassInput, setNewPassInput] = useState('');
+  const [confirmPassInput, setConfirmPassInput] = useState('');
+  const [passError, setPassError] = useState('');
+  const [passSubmitting, setPassSubmitting] = useState(false);
+
+  const handleSetPasswordSubmit = async (e) => {
+    e.preventDefault();
+    setPassError('');
+    if (!newPassInput || newPassInput.length < 4) {
+      setPassError('Password must be at least 4 characters long!');
+      return;
+    }
+    if (newPassInput !== confirmPassInput) {
+      setPassError('Passwords do not match! Please re-type.');
+      return;
+    }
+
+    setPassSubmitting(true);
+    try {
+      const targetUserId = session?.user?.id || session?.user?._id || session?.tenantId || session?.user?.email || session?.user?.phone;
+      const res = await authService.setPassword({
+        userId: targetUserId,
+        newPassword: newPassInput
+      });
+      setShowSetPasswordModal(false);
+      setSession(prev => ({
+        ...prev,
+        user: { ...prev?.user, isPasswordSet: true }
+      }));
+      setNewPassInput('');
+      setConfirmPassInput('');
+      showToast('Password updated successfully! Welcome to PGFlow.');
+    } catch (err) {
+      setPassError(err.message || 'Failed to update password');
+    } finally {
+      setPassSubmitting(false);
+    }
+  };
 
   // Form Data
   const [newPg, setNewPg] = useState({ name: '', address: '' });
@@ -143,48 +196,94 @@ export default function App() {
     setTimeout(() => setToast(null), 3000);
   };
 
-  // Fetch data
+  // Restore JWT Session on App launch
+  useEffect(() => {
+    const restoreSession = async () => {
+      try {
+        const res = await authService.getMe();
+        if (res && res.user) {
+          const role = res.user.role === 'owner' ? 'owner' : 'tenant';
+          let tenantId = 't_1';
+          setSession({
+            role,
+            tenantId,
+            user: res.user
+          });
+        }
+      } catch (err) {
+        setSession(null);
+      }
+    };
+    restoreSession();
+  }, []);
+
+  // Fetch data only when session exists
   const fetchAllData = async () => {
+    if (!session) return;
     try {
       setLoading(true);
-      const [pgsData, roomsData, tenantsData, paymentsData, complaintsData] = await Promise.all([
-        api.getPGs(),
-        api.getRooms(),
-        api.getTenants(),
-        api.getPayments(),
-        api.getComplaints()
-      ]);
-      setPgs(pgsData);
-      setRooms(roomsData);
-      setTenants(tenantsData);
-      setPayments(paymentsData);
-      setComplaints(complaintsData);
+      setError(null);
+
+      const pgsData = await api.getPGs().catch(err => { console.error('PGs fetch error:', err); return []; });
+      const roomsData = await api.getRooms().catch(err => { console.error('Rooms fetch error:', err); return []; });
+      const tenantsData = await api.getTenants().catch(err => { console.error('Tenants fetch error:', err); return []; });
+      const paymentsData = await api.getPayments().catch(err => { console.error('Payments fetch error:', err); return []; });
+      const complaintsData = await api.getComplaints().catch(err => { console.error('Complaints fetch error:', err); return []; });
+
+      const deduplicateById = (arr) => {
+        if (!Array.isArray(arr)) return [];
+        const seen = new Set();
+        return arr.filter(item => {
+          const idStr = getIdStr(item);
+          if (!idStr || seen.has(idStr)) return false;
+          seen.add(idStr);
+          return true;
+        });
+      };
+
+      setPgs(deduplicateById(pgsData));
+      setRooms(deduplicateById(roomsData));
+      setTenants(deduplicateById(tenantsData));
+      setPayments(Array.isArray(paymentsData) ? paymentsData : []);
+      setComplaints(Array.isArray(complaintsData) ? complaintsData : []);
       
       // Defaults for modals
-      if (pgsData.length > 0) {
-        setNewRoom(prev => ({ ...prev, pgId: pgsData[0].id || pgsData[0]._id }));
-        setNewTenant(prev => ({ ...prev, pgId: pgsData[0].id || pgsData[0]._id }));
+      if (Array.isArray(pgsData) && pgsData.length > 0) {
+        setNewRoom(prev => ({ ...prev, pgId: getIdStr(pgsData[0]) }));
+        setNewTenant(prev => ({ ...prev, pgId: getIdStr(pgsData[0]) }));
       }
-      if (tenantsData.length > 0) {
-        setNewComplaint(prev => ({ ...prev, tenantId: tenantsData[0].id || tenantsData[0]._id }));
+      if (Array.isArray(tenantsData) && tenantsData.length > 0) {
+        setNewComplaint(prev => ({ ...prev, tenantId: getIdStr(tenantsData[0]) }));
+        
+        // Update session tenantId if current user is tenant
+        if (session.role === 'tenant' && session.user) {
+          const t = tenantsData.find(tenant => 
+            (tenant.phone && session.user.phone && tenant.phone.trim() === session.user.phone.trim()) ||
+            (tenant.email && session.user.email && tenant.email.toLowerCase().trim() === session.user.email.toLowerCase().trim()) || 
+            (tenant.name && session.user.name && tenant.name.toLowerCase().trim() === session.user.name.toLowerCase().trim())
+          );
+          if (t) {
+            setSession(prev => ({ ...prev, tenantId: getIdStr(t) }));
+          }
+        }
       }
-      setError(null);
     } catch (err) {
       console.error(err);
-      setError('Connection to backend failed. Please confirm the servers are running.');
     } finally {
       setLoading(false);
     }
   };
 
   useEffect(() => {
-    fetchAllData();
-  }, []);
+    if (session) {
+      fetchAllData();
+    }
+  }, [session]);
 
   // Sync Room list in Tenant Form
   useEffect(() => {
-    if (newTenant.pgId) {
-      const filtered = rooms.filter(r => r.pgId.toString() === newTenant.pgId.toString() && r.occupied < r.capacity);
+    if (newTenant.pgId && rooms.length > 0) {
+      const filtered = rooms.filter(r => r.pgId && r.pgId.toString() === newTenant.pgId.toString() && r.occupied < r.capacity);
       if (filtered.length > 0) {
         setNewTenant(prev => ({ 
           ...prev, 
@@ -222,7 +321,7 @@ export default function App() {
         ]);
       } else {
         const tenant = tenants.find(t => (t.id || t._id).toString() === session.tenantId.toString());
-        const tName = tenant ? tenant.name : 'Tenant';
+        const tName = tenant ? tenant.name : (session.user?.name || 'Tenant');
         setChatHistory([
           { role: 'assistant', content: `Hello ${tName}! I am your PGFlow Tenant Assistant. Ask me about your room details, rent status, or active complaints.` }
         ]);
@@ -230,41 +329,106 @@ export default function App() {
     }
   }, [session, tenants]);
 
-  // LOGIN ACTIONS
-  const handleLogin = (e) => {
+  // AUTHENTICATION ACTIONS
+  const handleAuthSubmit = async (e) => {
     e.preventDefault();
-    if (loginRole === 'owner') {
-      if (ownerUsername === 'owner' && ownerPassword === 'password') {
-        const newSession = { role: 'owner' };
-        localStorage.setItem('pgflow_session', JSON.stringify(newSession));
-        setSession(newSession);
-        setActiveTab('dashboard');
-        showToast('Logged in as PG Owner!');
+    setAuthError('');
+    setAuthSubmitting(true);
+
+    try {
+      const res = await authService.login({ email: authEmail, password: authPassword });
+      if (res.token) localStorage.setItem('pgflow_token', res.token);
+      const role = res.user.role === 'owner' ? 'owner' : 'tenant';
+      let tenantId = 't_1';
+      const t = tenants.find(tenant => 
+        (tenant.phone && res.user.phone && tenant.phone.trim() === res.user.phone.trim()) ||
+        (tenant.phone && tenant.phone.trim() === authEmail.trim()) || 
+        (tenant.email && res.user.email && tenant.email.toLowerCase().trim() === res.user.email.toLowerCase().trim()) || 
+        (tenant.name && res.user.name && tenant.name.toLowerCase().trim() === res.user.name.toLowerCase().trim())
+      );
+      if (t) tenantId = getIdStr(t);
+      
+      const isPassSet = (role === 'owner') ? true : (res.user.isPasswordSet === true);
+
+      setSession({ 
+        role, 
+        tenantId, 
+        user: { 
+          ...res.user, 
+          isPasswordSet: isPassSet 
+        } 
+      });
+      setActiveTab('dashboard');
+      if (!isPassSet) {
+        setShowSetPasswordModal(true);
+        showToast(`Logged in! Please set your new custom password.`, 'info');
       } else {
-        showToast('Invalid Owner credentials!', 'error');
+        setShowSetPasswordModal(false);
+        showToast(`Logged in as ${res.user.name}!`);
       }
-    } else {
-      // Find tenant by phone
-      const t = tenants.find(tenant => tenant.phone === tenantPhone.trim());
-      if (t) {
-        const newSession = { role: 'tenant', tenantId: t.id || t._id };
-        localStorage.setItem('pgflow_session', JSON.stringify(newSession));
-        setSession(newSession);
-        setActiveTab('dashboard');
-        showToast(`Logged in as tenant ${t.name}!`);
-      } else {
-        showToast('No tenant found with this phone number!', 'error');
-      }
+    } catch (err) {
+      setAuthError(err.message || 'Sign in failed. Check phone number & password.');
+    } finally {
+      setAuthSubmitting(false);
     }
   };
 
-  const handleLogout = () => {
-    localStorage.removeItem('pgflow_session');
-    setSession(null);
-    setOwnerUsername('');
-    setOwnerPassword('');
-    setTenantPhone('');
-    showToast('Logged out successfully');
+  const handleQuickLogin = async (email, password) => {
+    setAuthEmail(email);
+    setAuthPassword(password);
+    setAuthError('');
+    setAuthSubmitting(true);
+    try {
+      const res = await authService.login({ email, password });
+      if (res.token) localStorage.setItem('pgflow_token', res.token);
+      const role = res.user.role === 'owner' ? 'owner' : 'tenant';
+      let tenantId = 't_1';
+      const t = tenants.find(tenant => 
+        (tenant.phone && res.user.phone && tenant.phone.trim() === res.user.phone.trim()) ||
+        (tenant.phone && tenant.phone.trim() === email.trim()) || 
+        (tenant.email && res.user.email && tenant.email.toLowerCase().trim() === res.user.email.toLowerCase().trim()) || 
+        (tenant.name && res.user.name && tenant.name.toLowerCase().trim() === res.user.name.toLowerCase().trim())
+      );
+      if (t) tenantId = getIdStr(t);
+
+      const isPassSet = (role === 'owner') ? true : (res.user.isPasswordSet === true);
+
+      setSession({ 
+        role, 
+        tenantId, 
+        user: { 
+          ...res.user, 
+          isPasswordSet: isPassSet 
+        } 
+      });
+      setActiveTab('dashboard');
+      if (!isPassSet) {
+        setShowSetPasswordModal(true);
+        showToast(`Logged in! Please set your new custom password.`, 'info');
+      } else {
+        setShowSetPasswordModal(false);
+        showToast(`Logged in as ${res.user.name}!`);
+      }
+    } catch (err) {
+      setAuthError(err.message || 'Quick login failed');
+    } finally {
+      setAuthSubmitting(false);
+    }
+  };
+
+  const handleLogout = async () => {
+    try {
+      await authService.logout();
+    } catch (err) {
+      console.error(err);
+    } finally {
+      localStorage.removeItem('pgflow_token');
+      setSession(null);
+      setAuthEmail('');
+      setAuthPassword('');
+      setAuthName('');
+      showToast('Logged out successfully');
+    }
   };
 
   const handleDemoTenantLogin = (t) => {
@@ -307,36 +471,178 @@ export default function App() {
     }
   };
 
+  const handleEditPgOpen = (pg) => {
+    setPgError('');
+    setEditingPg({
+      id: getIdStr(pg),
+      name: pg.name || '',
+      address: pg.address || ''
+    });
+    setShowEditPgModal(true);
+  };
+
+  const handleUpdatePgSubmit = async (e) => {
+    e.preventDefault();
+    setPgError('');
+    if (!editingPg) return;
+    try {
+      await api.updatePG(editingPg.id, {
+        name: editingPg.name,
+        address: editingPg.address
+      });
+      setShowEditPgModal(false);
+      setEditingPg(null);
+      setPgError('');
+      await fetchAllData();
+      showToast('PG property details updated successfully!');
+    } catch (err) {
+      setPgError(err.message);
+      showToast(err.message, 'error');
+    }
+  };
+
+  const handleDeletePg = async (pg) => {
+    const pgName = pg.name || 'this PG';
+    if (window.confirm(`Delete "${pgName}"? This will permanently remove all associated rooms, tenants, and payment records.`)) {
+      try {
+        await api.deletePG(getIdStr(pg));
+        await fetchAllData();
+        showToast(`"${pgName}" deleted successfully!`);
+      } catch (err) {
+        showToast(err.message, 'error');
+      }
+    }
+  };
+
   const handleAddRoom = async (e) => {
     e.preventDefault();
+    setRoomError('');
     try {
+      const roomNumStr = (newRoom.roomNumber || '').toString().trim().toLowerCase();
+      const targetPgId = getIdStr(newRoom.pgId);
+
+      const existingRoom = rooms.find(r => 
+        getIdStr(r.pgId) === targetPgId && 
+        (r.roomNumber || '').toString().trim().toLowerCase() === roomNumStr
+      );
+
+      if (existingRoom) {
+        const msg = `Room ${newRoom.roomNumber} already exists in this PG!`;
+        setRoomError(msg);
+        showToast(msg, 'error');
+        return;
+      }
+
       await api.addRoom({
         ...newRoom,
         capacity: Number(newRoom.capacity),
         rent: Number(newRoom.rent)
       });
       setShowRoomModal(false);
+      setRoomError('');
       setNewRoom(prev => ({ ...prev, roomNumber: '', capacity: '', rent: '' }));
       await fetchAllData();
       showToast('Room added successfully!');
     } catch (err) {
+      setRoomError(err.message);
+      showToast(err.message, 'error');
+    }
+  };
+
+  const handleEditRoomOpen = (room) => {
+    setRoomError('');
+    setEditingRoom({
+      id: getIdStr(room),
+      pgId: getIdStr(room.pgId),
+      roomNumber: room.roomNumber,
+      capacity: room.capacity,
+      rent: room.rent
+    });
+    setShowEditRoomModal(true);
+  };
+
+  const handleUpdateRoomSubmit = async (e) => {
+    e.preventDefault();
+    setRoomError('');
+    if (!editingRoom) return;
+    try {
+      const roomNumStr = (editingRoom.roomNumber || '').toString().trim().toLowerCase();
+      const targetPgId = getIdStr(editingRoom.pgId);
+
+      const duplicate = rooms.find(r => 
+        getIdStr(r) !== getIdStr(editingRoom.id) &&
+        getIdStr(r.pgId) === targetPgId && 
+        (r.roomNumber || '').toString().trim().toLowerCase() === roomNumStr
+      );
+
+      if (duplicate) {
+        const msg = `Room ${editingRoom.roomNumber} already exists in this PG!`;
+        setRoomError(msg);
+        showToast(msg, 'error');
+        return;
+      }
+
+      const roomTenantsCount = tenants.filter(t => getIdStr(t.roomId) === editingRoom.id).length;
+      if (Number(editingRoom.capacity) < roomTenantsCount) {
+        const msg = `Cannot reduce capacity below current occupants count (${roomTenantsCount})!`;
+        setRoomError(msg);
+        showToast(msg, 'error');
+        return;
+      }
+
+      await api.updateRoom(editingRoom.id, {
+        roomNumber: editingRoom.roomNumber,
+        capacity: Number(editingRoom.capacity),
+        rent: Number(editingRoom.rent),
+        pgId: editingRoom.pgId
+      });
+
+      setShowEditRoomModal(false);
+      setEditingRoom(null);
+      setRoomError('');
+      await fetchAllData();
+      showToast('Room details updated successfully!');
+    } catch (err) {
+      setRoomError(err.message);
       showToast(err.message, 'error');
     }
   };
 
   const handleAddTenant = async (e) => {
     e.preventDefault();
-    if (!newTenant.roomId) {
-      showToast('Select an available room first!', 'error');
+    setTenantError('');
+    const cleanPhone = (newTenant.phone || '').toString().trim();
+    if (!cleanPhone) {
+      const msg = 'Please enter a valid 10-digit contact phone number!';
+      setTenantError(msg);
+      showToast(msg, 'error');
       return;
     }
+
+    const existingTenant = tenants.find(t => (t.phone || '').toString().trim() === cleanPhone);
+    if (existingTenant) {
+      const msg = `A tenant with phone number '${cleanPhone}' already exists (${existingTenant.name})! Each tenant must have a unique phone number.`;
+      setTenantError(msg);
+      showToast(msg, 'error');
+      return;
+    }
+
+    if (!newTenant.roomId) {
+      const msg = 'Select an available room first!';
+      setTenantError(msg);
+      showToast(msg, 'error');
+      return;
+    }
+
     try {
       await api.addTenant({
         ...newTenant,
+        phone: cleanPhone,
         rentAmount: Number(newTenant.rentAmount),
         deposit: Number(newTenant.deposit || 0)
       });
       setShowTenantModal(false);
+      setTenantError('');
       setNewTenant({
         name: '', phone: '', aadhaar: '', joiningDate: new Date().toISOString().split('T')[0],
         pgId: pgs[0]?.id || pgs[0]?._id || '', roomId: '', rentAmount: '', deposit: '', dueDate: '5'
@@ -344,6 +650,7 @@ export default function App() {
       await fetchAllData();
       showToast('Tenant registered successfully!');
     } catch (err) {
+      setTenantError(err.message);
       showToast(err.message, 'error');
     }
   };
@@ -478,6 +785,14 @@ export default function App() {
     }
   };
 
+  const getIdStr = (item) => {
+    if (!item) return '';
+    if (typeof item === 'string') return item;
+    if (item.id) return item.id.toString();
+    if (item._id) return item._id.toString();
+    return item.toString();
+  };
+
   // Reminder generators
   const copyReminderText = async (tenant, payment) => {
     try {
@@ -488,7 +803,7 @@ export default function App() {
 
       await api.remindPayment(payment.id || payment._id, reminderTimestamp);
 
-      const pg = pgs.find(p => (p.id || p._id).toString() === tenant.pgId.toString());
+      const pg = pgs.find(p => getIdStr(p) === getIdStr(tenant.pgId));
       const message = `Hello ${tenant.name}! Friendly reminder that your rent for ${payment.month} of ₹${payment.amount} is due. Please scan the QR in your dashboard and upload the receipt screenshot. - ${pg ? pg.name : 'PG'}`;
       navigator.clipboard.writeText(message);
       
@@ -500,25 +815,38 @@ export default function App() {
   };
 
   // Lookups & mappings
-  const pgMap = new Map(pgs.map(p => [(p.id || p._id).toString(), p.name]));
-  const roomMap = new Map(rooms.map(r => [(r.id || r._id).toString(), r]));
-  const tenantMap = new Map(tenants.map(t => [(t.id || t._id).toString(), t]));
+  const pgMap = new Map(pgs.map(p => [getIdStr(p), p.name]));
+  const roomMap = new Map(rooms.map(r => [getIdStr(r), r]));
+  const tenantMap = new Map(tenants.map(t => [getIdStr(t), t]));
+
+  const getCurrentMonthName = () => {
+    return new Date().toLocaleDateString('en-US', { month: 'long', year: 'numeric' });
+  };
 
   const getDisplayStatus = (p) => {
     if (!p) return 'Pending';
     if (p.status === 'Paid' || p.status === 'Under Review') return p.status;
-    return p.month === 'July 2026' ? 'Pending' : 'Overdue';
+    return p.month === getCurrentMonthName() ? 'Pending' : 'Overdue';
   };
 
   // TENANT LOGIN SCOPE GETTERS
   const getLoggedInTenant = () => {
     if (!session || session.role !== 'tenant') return null;
-    return tenants.find(t => (t.id || t._id).toString() === session.tenantId.toString());
+    const sId = getIdStr(session.tenantId);
+    let t = tenants.find(t => getIdStr(t) === sId);
+    if (!t && session.user) {
+      t = tenants.find(t => 
+        (t.phone && session.user.phone && t.phone.trim() === session.user.phone.trim()) ||
+        (t.email && session.user.email && t.email.toLowerCase().trim() === session.user.email.toLowerCase().trim()) ||
+        (t.name && session.user.name && t.name.toLowerCase().trim() === session.user.name.toLowerCase().trim())
+      );
+    }
+    return t || (tenants.length > 0 ? tenants[0] : null);
   };
 
   const getTenantRoommates = (tenant) => {
-    if (!tenant) return [];
-    return tenants.filter(t => t.roomId.toString() === tenant.roomId.toString() && (t.id || t._id).toString() !== (tenant.id || tenant._id).toString());
+    if (!tenant || !tenant.roomId) return [];
+    return tenants.filter(t => t.roomId && getIdStr(t.roomId) === getIdStr(tenant.roomId) && getIdStr(t) !== getIdStr(tenant));
   };
 
   // Context Filtration based on Session role & selected PG filters
@@ -526,26 +854,26 @@ export default function App() {
     if (!session) return { rooms: [], tenants: [], payments: [], complaints: [] };
     
     if (session.role === 'tenant') {
-      const tId = session.tenantId.toString();
-      const t = tenants.find(t => (t.id || t._id).toString() === tId);
+      const t = getLoggedInTenant();
       if (!t) return { rooms: [], tenants: [], payments: [], complaints: [] };
+      const tId = getIdStr(t);
       return {
-        rooms: rooms.filter(r => (r.id || r._id).toString() === t.roomId.toString()),
+        rooms: rooms.filter(r => t.roomId && getIdStr(r) === getIdStr(t.roomId)),
         tenants: [t],
-        payments: payments.filter(p => p.tenantId.toString() === tId),
-        complaints: complaints.filter(c => c.tenantId.toString() === tId)
+        payments: payments.filter(p => getIdStr(p.tenantId) === tId),
+        complaints: complaints.filter(c => getIdStr(c.tenantId) === tId)
       };
     } else {
       // Owner Filtered context
-      const filteredR = rooms.filter(r => selectedPgFilter === 'all' || r.pgId.toString() === selectedPgFilter);
-      const filteredT = tenants.filter(t => selectedPgFilter === 'all' || t.pgId.toString() === selectedPgFilter);
+      const filteredR = rooms.filter(r => selectedPgFilter === 'all' || getIdStr(r.pgId) === selectedPgFilter);
+      const filteredT = tenants.filter(t => selectedPgFilter === 'all' || getIdStr(t.pgId) === selectedPgFilter);
       const filteredP = payments.filter(p => {
-        const tenant = tenantMap.get(p.tenantId.toString());
-        return tenant && (selectedPgFilter === 'all' || tenant.pgId.toString() === selectedPgFilter);
+        const tenant = tenantMap.get(getIdStr(p.tenantId));
+        return tenant && (selectedPgFilter === 'all' || getIdStr(tenant.pgId) === selectedPgFilter);
       });
       const filteredC = complaints.filter(c => {
-        const tenant = tenantMap.get(c.tenantId.toString());
-        return tenant && (selectedPgFilter === 'all' || tenant.pgId.toString() === selectedPgFilter);
+        const tenant = tenantMap.get(getIdStr(c.tenantId));
+        return tenant && (selectedPgFilter === 'all' || getIdStr(tenant.pgId) === selectedPgFilter);
       });
       return { rooms: filteredR, tenants: filteredT, payments: filteredP, complaints: filteredC };
     }
@@ -556,16 +884,16 @@ export default function App() {
   // Metric summaries (July 2026 stats)
   const totalPGsCount = selectedPgFilter === 'all' ? pgs.length : 1;
   const totalRoomsCount = filteredData.rooms.length;
-  const occupiedBeds = filteredData.rooms.reduce((sum, r) => sum + r.occupied, 0);
-  const totalBeds = filteredData.rooms.reduce((sum, r) => sum + r.capacity, 0);
+  const occupiedBeds = filteredData.rooms.reduce((sum, r) => sum + (r.occupied || 0), 0);
+  const totalBeds = filteredData.rooms.reduce((sum, r) => sum + (r.capacity || 0), 0);
   const vacantBeds = totalBeds - occupiedBeds;
 
   const julyPayments = filteredData.payments.filter(p => p.month === 'July 2026');
-  const totalJulyRevenue = julyPayments.filter(p => p.status === 'Paid').reduce((sum, p) => sum + p.amount, 0);
-  const totalJulyPending = julyPayments.filter(p => p.status !== 'Paid' && p.status !== 'Under Review').reduce((sum, p) => sum + p.amount, 0);
-  const totalJulyUnderReview = julyPayments.filter(p => p.status === 'Under Review').reduce((sum, p) => sum + p.amount, 0);
+  const totalJulyRevenue = julyPayments.filter(p => p.status === 'Paid').reduce((sum, p) => sum + (p.amount || 0), 0);
+  const totalJulyPending = julyPayments.filter(p => p.status !== 'Paid' && p.status !== 'Under Review').reduce((sum, p) => sum + (p.amount || 0), 0);
+  const totalJulyUnderReview = julyPayments.filter(p => p.status === 'Under Review').reduce((sum, p) => sum + (p.amount || 0), 0);
 
-  const juneOverdues = filteredData.payments.filter(p => p.month === 'June 2026' && p.status === 'Overdue').reduce((sum, p) => sum + p.amount, 0);
+  const juneOverdues = filteredData.payments.filter(p => p.month === 'June 2026' && p.status === 'Overdue').reduce((sum, p) => sum + (p.amount || 0), 0);
   const totalOutstanding = totalJulyPending + juneOverdues;
 
   // Chart configuration helpers (Owner only)
@@ -574,11 +902,11 @@ export default function App() {
     pgs.forEach(pg => { dataMap[pg.name] = 0; });
 
     payments.filter(p => p.month === 'July 2026' && p.status === 'Paid').forEach(p => {
-      const tenant = tenantMap.get(p.tenantId.toString());
+      const tenant = tenantMap.get(getIdStr(p.tenantId));
       if (tenant) {
-        const pgName = pgMap.get(tenant.pgId.toString());
+        const pgName = pgMap.get(getIdStr(tenant.pgId));
         if (pgName && dataMap[pgName] !== undefined) {
-          dataMap[pgName] += p.amount;
+          dataMap[pgName] += (p.amount || 0);
         }
       }
     });
@@ -603,10 +931,10 @@ export default function App() {
     const rates = [];
 
     pgs.forEach(pg => {
-      const pgIdStr = (pg.id || pg._id).toString();
-      const pgRooms = rooms.filter(r => r.pgId.toString() === pgIdStr);
-      const total = pgRooms.reduce((sum, r) => sum + r.capacity, 0);
-      const occupied = pgRooms.reduce((sum, r) => sum + r.occupied, 0);
+      const pgIdStr = getIdStr(pg);
+      const pgRooms = rooms.filter(r => getIdStr(r.pgId) === pgIdStr);
+      const total = pgRooms.reduce((sum, r) => sum + (r.capacity || 0), 0);
+      const occupied = pgRooms.reduce((sum, r) => sum + (r.occupied || 0), 0);
       const rate = total > 0 ? Math.round((occupied / total) * 100) : 0;
       
       labels.push(pg.name);
@@ -700,139 +1028,69 @@ export default function App() {
             <p className="text-slate-400 text-sm max-w-md leading-relaxed">
               Ditch paper ledgers and chaotic chats. Track rent clearances, receive UPI screenshots, review transactions, manage maintenance tickets, and consult our Gemini AI Copilot all in one hub.
             </p>
-
-            <div className="border-t border-slate-800 pt-6 space-y-3 max-w-md">
-              <span className="text-[10px] font-bold uppercase tracking-wider text-slate-500 block">System Demonstration Utilities:</span>
-              <button 
-                onClick={handleResetDB}
-                className="flex items-center gap-2 bg-slate-900 hover:bg-slate-800 text-slate-300 font-semibold py-2 px-4 rounded-xl text-xs border border-slate-800 transition-colors cursor-pointer"
-              >
-                <RefreshCw size={13} />
-                <span>Reset Demo Seed Data</span>
-              </button>
-            </div>
           </div>
 
           {/* Login Interface Panel */}
           <div className="md:col-span-6 flex flex-col">
             <div className="glass-panel p-8 w-full flex flex-col justify-between">
               
-              {/* Tab Selector */}
+              {/* Sign In Header */}
               <div>
-                <div className="flex bg-slate-950/60 p-1.5 rounded-xl border border-slate-850 mb-6">
-                  <button 
-                    onClick={() => { setLoginRole('owner'); setTenantPhone(''); }}
-                    className={`flex-1 py-2 text-xs font-bold rounded-lg transition-all flex items-center justify-center gap-1.5 cursor-pointer ${
-                      loginRole === 'owner' ? 'bg-brand-600 text-white shadow' : 'text-slate-400 hover:text-slate-200'
-                    }`}
-                  >
-                    <Lock size={12} />
-                    Owner Portal
-                  </button>
-                  <button 
-                    onClick={() => { setLoginRole('tenant'); setOwnerUsername(''); setOwnerPassword(''); }}
-                    className={`flex-1 py-2 text-xs font-bold rounded-lg transition-all flex items-center justify-center gap-1.5 cursor-pointer ${
-                      loginRole === 'tenant' ? 'bg-brand-600 text-white shadow' : 'text-slate-400 hover:text-slate-200'
-                    }`}
-                  >
-                    <User size={12} />
-                    Tenant Portal
-                  </button>
+                <div className="flex items-center gap-2 mb-2">
+                  <Lock size={18} className="text-brand-400" />
+                  <h3 className="text-lg font-bold text-white">Portal Sign In</h3>
                 </div>
-
-                <h3 className="text-lg font-bold text-white mb-2">
-                  {loginRole === 'owner' ? 'Owner Authorization' : 'Tenant Check-In'}
-                </h3>
                 <p className="text-xs text-slate-500 mb-6">
-                  {loginRole === 'owner' ? 'Please log in with owner admin credentials.' : 'Verify your account using your registered phone.'}
+                  Sign in using your 10-digit registered phone number (or owner email) and password.
                 </p>
 
-                <form onSubmit={handleLogin} className="space-y-4">
-                  {loginRole === 'owner' ? (
-                    <>
-                      <div className="flex flex-col gap-1.5">
-                        <label className="text-[10px] font-bold text-slate-400 uppercase tracking-wider">Username</label>
-                        <input 
-                          type="text"
-                          value={ownerUsername}
-                          onChange={(e) => setOwnerUsername(e.target.value)}
-                          required
-                          placeholder="e.g. owner"
-                          className="glass-input text-sm"
-                        />
-                      </div>
-                      <div className="flex flex-col gap-1.5">
-                        <label className="text-[10px] font-bold text-slate-400 uppercase tracking-wider">Password</label>
-                        <input 
-                          type="password"
-                          value={ownerPassword}
-                          onChange={(e) => setOwnerPassword(e.target.value)}
-                          required
-                          placeholder="••••••••"
-                          className="glass-input text-sm"
-                        />
-                      </div>
-                    </>
-                  ) : (
-                    <div className="flex flex-col gap-1.5">
-                      <label className="text-[10px] font-bold text-slate-400 uppercase tracking-wider">Phone Number</label>
+                {authError && (
+                  <div className="mb-4 p-3 bg-rose-500/10 border border-rose-500/30 rounded-xl flex items-center gap-2 text-rose-400 text-xs">
+                    <AlertCircle size={15} className="shrink-0" />
+                    <span>{authError}</span>
+                  </div>
+                )}
+
+                <form onSubmit={handleAuthSubmit} className="space-y-4">
+                  <div className="flex flex-col gap-1.5">
+                    <label className="text-[10px] font-bold text-slate-400 uppercase tracking-wider">Phone Number / Account ID</label>
+                    <div className="relative">
+                      <Phone size={16} className="absolute left-3.5 top-1/2 -translate-y-1/2 text-slate-400 z-10" />
                       <input 
                         type="text"
-                        maxLength="10"
-                        value={tenantPhone}
-                        onChange={(e) => setTenantPhone(e.target.value)}
+                        value={authEmail}
+                        onChange={(e) => setAuthEmail(e.target.value)}
                         required
-                        placeholder="Enter 10-digit number"
-                        className="glass-input text-sm"
+                        placeholder="e.g. 9765976597 or 9876543210"
+                        className="glass-input-icon text-sm w-full font-medium"
                       />
                     </div>
-                  )}
+                  </div>
+
+                  <div className="flex flex-col gap-1.5">
+                    <label className="text-[10px] font-bold text-slate-400 uppercase tracking-wider">Password</label>
+                    <div className="relative">
+                      <Lock size={16} className="absolute left-3.5 top-1/2 -translate-y-1/2 text-slate-400 z-10" />
+                      <input 
+                        type="password"
+                        value={authPassword}
+                        onChange={(e) => setAuthPassword(e.target.value)}
+                        required
+                        placeholder="••••••••"
+                        className="glass-input-icon text-sm w-full"
+                      />
+                    </div>
+                  </div>
 
                   <button 
                     type="submit" 
-                    className="w-full bg-brand-600 hover:bg-brand-700 text-white font-semibold py-3 rounded-xl text-sm transition-colors cursor-pointer flex items-center justify-center gap-2"
+                    disabled={authSubmitting}
+                    className="w-full bg-brand-600 hover:bg-brand-700 text-white font-semibold py-3 rounded-xl text-sm transition-colors cursor-pointer flex items-center justify-center gap-2 shadow-lg shadow-brand-600/20 disabled:opacity-50"
                   >
-                    <span>Authenticate</span>
+                    <span>{authSubmitting ? 'Authenticating...' : 'Sign In'}</span>
                     <ArrowRight size={15} />
                   </button>
                 </form>
-              </div>
-
-              {/* DEMO SIDEBAR FOR HACKATHONS */}
-              <div className="mt-8 border-t border-slate-800/80 pt-6 space-y-4">
-                <span className="text-[10px] font-extrabold uppercase tracking-widest text-brand-400 block">✨ HACKATHON DEMO ACCOUNTS</span>
-                
-                {loginRole === 'owner' ? (
-                  <div 
-                    onClick={() => { setOwnerUsername('owner'); setOwnerPassword('password'); }}
-                    className="p-3 bg-slate-900/40 hover:bg-slate-900/80 border border-slate-800 rounded-xl flex items-center justify-between cursor-pointer transition-all"
-                  >
-                    <div>
-                      <span className="text-xs font-bold text-white block">Auto-Fill Owner</span>
-                      <span className="text-[10px] text-slate-500">Username: owner / Password: password</span>
-                    </div>
-                    <ArrowRight size={13} className="text-brand-400" />
-                  </div>
-                ) : (
-                  <div className="space-y-2">
-                    <span className="text-[9px] text-slate-500 font-semibold block">Click to instantly login as:</span>
-                    <div className="max-h-36 overflow-y-auto pr-1 space-y-2 custom-scrollbar">
-                      <div className="grid grid-cols-2 gap-2">
-                        {tenants.map(t => (
-                          <button
-                            key={t.id || t._id}
-                            onClick={() => handleDemoTenantLogin(t)}
-                            className="p-2 bg-slate-900/40 hover:bg-slate-900/80 border border-slate-800 hover:border-slate-700 rounded-xl text-left text-xs transition-all cursor-pointer truncate"
-                            title={`Login as ${t.name}`}
-                          >
-                            <span className="font-bold text-slate-200 block truncate">{t.name}</span>
-                            <span className="text-[9px] text-slate-500">{t.phone}</span>
-                          </button>
-                        ))}
-                      </div>
-                    </div>
-                  </div>
-                )}
               </div>
 
             </div>
@@ -868,12 +1126,13 @@ export default function App() {
     const pgName = pgMap.get(loggedInTenant.pgId.toString()) || 'Unknown PG';
     const roommates = getTenantRoommates(loggedInTenant);
     
-    // Find July payment record
-    const julyPayment = filteredData.payments.find(p => p.month === 'July 2026') || { status: 'Pending', id: '' };
+    // Find current month payment record
+    const currentMonthStr = getCurrentMonthName();
+    const julyPayment = filteredData.payments.find(p => p.month === currentMonthStr) || filteredData.payments.find(p => p.month === 'July 2026') || { status: 'Pending', id: '' };
     const activeReminders = filteredData.payments.filter(p => p.status !== 'Paid' && p.reminderTimestamp);
 
     // Past unpaid helpers
-    const pastUnpaid = filteredData.payments.filter(p => p.month !== 'July 2026' && p.status !== 'Paid');
+    const pastUnpaid = filteredData.payments.filter(p => p.month !== currentMonthStr && p.status !== 'Paid');
     const isPastUnpaidExist = pastUnpaid.length > 0;
     const monthOrder = { 'April 2026': 1, 'May 2026': 2, 'June 2026': 3, 'July 2026': 4 };
     const sortedPastUnpaid = [...pastUnpaid].sort((a, b) => (monthOrder[a.month] || 0) - (monthOrder[b.month] || 0));
@@ -980,16 +1239,38 @@ export default function App() {
               
               {/* TENANT DASHBOARD */}
               {activeTab === 'dashboard' && (
-                <div className="grid grid-cols-1 lg:grid-cols-3 gap-8">
-                  
-                  {/* Left stats & details */}
-                  <div className="lg:col-span-2 space-y-8">
+                <div className="space-y-8">
+                  {/* Security Banner if using default password */}
+                  {session.user?.isPasswordSet === false && (
+                    <div className="bg-gradient-to-r from-amber-500/20 via-amber-500/10 to-transparent border-2 border-amber-500/40 p-4 rounded-2xl flex items-center justify-between shadow-lg shadow-amber-500/5">
+                      <div className="flex items-center gap-3">
+                        <div className="h-10 w-10 bg-amber-500/20 rounded-xl flex items-center justify-center text-amber-400 shrink-0">
+                          <KeyRound size={20} />
+                        </div>
+                        <div>
+                          <h4 className="text-xs font-extrabold text-amber-200">Security Alert: You are using the default password ('password')</h4>
+                          <p className="text-[11px] text-amber-300/80 mt-0.5">Please set a new custom password to keep your account safe.</p>
+                        </div>
+                      </div>
+                      <button 
+                        onClick={() => setShowSetPasswordModal(true)}
+                        className="bg-amber-500 hover:bg-amber-400 text-slate-950 font-extrabold px-4 py-2 rounded-xl text-xs transition-colors cursor-pointer shrink-0 shadow-md"
+                      >
+                        Set Custom Password Now
+                      </button>
+                    </div>
+                  )}
+
+                  <div className="grid grid-cols-1 lg:grid-cols-3 gap-8">
                     
-                    {/* Welcome Banner */}
-                    <div className="glass-panel p-6 border-brand-500/10 relative overflow-hidden">
-                      <div className="absolute top-0 right-0 h-32 w-32 bg-brand-500/5 rounded-full blur-2xl"></div>
-                      <h3 className="text-xl font-bold text-white">Welcome back, {loggedInTenant.name}!</h3>
-                      <p className="text-xs text-slate-400 mt-1">Review your room details, pending invoices, or update structural issues below.</p>
+                    {/* Left stats & details */}
+                    <div className="lg:col-span-2 space-y-8">
+                      
+                      {/* Welcome Banner */}
+                      <div className="glass-panel p-6 border-brand-500/10 relative overflow-hidden">
+                        <div className="absolute top-0 right-0 h-32 w-32 bg-brand-500/5 rounded-full blur-2xl"></div>
+                        <h3 className="text-xl font-bold text-white">Welcome back, {loggedInTenant.name}!</h3>
+                        <p className="text-xs text-slate-400 mt-1">Review your room details, pending invoices, or update structural issues below.</p>
                       
                       <div className="grid grid-cols-2 gap-4 mt-6 pt-6 border-t border-slate-800/60">
                         <div>
@@ -1162,7 +1443,8 @@ export default function App() {
                   </div>
 
                 </div>
-              )}
+              </div>
+            )}
 
               {/* TENANT BILL HISTORY */}
               {activeTab === 'history' && (
@@ -1583,16 +1865,94 @@ export default function App() {
           </div>
         )}
 
+        {/* FIRST TIME LOGIN - SET PASSWORD MODAL FOR TENANTS */}
+        {(showSetPasswordModal || (session && session.user && session.user.isPasswordSet === false)) && (
+          <div className="fixed inset-0 bg-slate-950/90 backdrop-blur-md z-[9999] flex items-center justify-center p-4">
+            <div className="glass-panel w-full max-w-md p-6 relative border-2 border-brand-500/50 shadow-2xl">
+              <button 
+                onClick={() => setShowSetPasswordModal(false)} 
+                className="absolute top-4 right-4 text-slate-500 hover:text-slate-300 cursor-pointer"
+              >
+                <X size={18} />
+              </button>
+              <div className="flex items-center gap-3 mb-3">
+                <div className="h-10 w-10 bg-brand-600/20 border border-brand-500/40 rounded-xl flex items-center justify-center text-brand-400">
+                  <KeyRound size={20} />
+                </div>
+                <div>
+                  <h3 className="text-base font-extrabold text-white">First Time Login - Set Your Password</h3>
+                  <p className="text-xs text-slate-400">Welcome, {session.user.name}!</p>
+                </div>
+              </div>
+
+              <p className="text-xs text-slate-400 mb-4 leading-relaxed">
+                Your tenant account was created with a default password. Please set a custom password to secure your account and access your dashboard.
+              </p>
+
+              {passError && (
+                <div className="mb-4 p-3 bg-rose-500/20 border border-rose-500/50 rounded-xl flex items-center gap-2 text-rose-300 text-xs font-bold animate-shake">
+                  <AlertCircle size={16} className="text-rose-400 shrink-0" />
+                  <span>{passError}</span>
+                </div>
+              )}
+
+              <form onSubmit={handleSetPasswordSubmit} className="space-y-4">
+                <div className="flex flex-col gap-1.5">
+                  <label className="text-xs font-semibold text-slate-400">New Password</label>
+                  <div className="relative">
+                    <Lock size={16} className="absolute left-3.5 top-1/2 -translate-y-1/2 text-slate-400 z-10" />
+                    <input 
+                      type="password"
+                      value={newPassInput}
+                      onChange={(e) => setNewPassInput(e.target.value)}
+                      required
+                      minLength={4}
+                      placeholder="Enter new password (min 4 chars)"
+                      className="glass-input-icon text-sm w-full font-medium"
+                    />
+                  </div>
+                </div>
+
+                <div className="flex flex-col gap-1.5">
+                  <label className="text-xs font-semibold text-slate-400">Confirm New Password</label>
+                  <div className="relative">
+                    <Lock size={16} className="absolute left-3.5 top-1/2 -translate-y-1/2 text-slate-400 z-10" />
+                    <input 
+                      type="password"
+                      value={confirmPassInput}
+                      onChange={(e) => setConfirmPassInput(e.target.value)}
+                      required
+                      minLength={4}
+                      placeholder="Re-enter new password"
+                      className="glass-input-icon text-sm w-full font-medium"
+                    />
+                  </div>
+                </div>
+
+                <button 
+                  type="submit"
+                  disabled={passSubmitting}
+                  className="w-full bg-brand-600 hover:bg-brand-700 text-white font-semibold py-3 rounded-xl text-xs transition-colors cursor-pointer flex items-center justify-center gap-2 shadow-lg shadow-brand-500/20 disabled:opacity-50 mt-2"
+                >
+                  <span>{passSubmitting ? 'Updating Password...' : 'Set Password & Continue'}</span>
+                  <ArrowRight size={15} />
+                </button>
+              </form>
+            </div>
+          </div>
+        )}
+
       </div>
     );
   }
 
   // 3. LOGGED IN AS OWNER
-  // Find all payments that are currently 'Under Review'
-  const reviewQueue = payments.filter(p => p.status === 'Under Review');
+  if (session && session.role === 'owner') {
+    // Find all payments that are currently 'Under Review'
+    const reviewQueue = payments.filter(p => p.status === 'Under Review');
 
-  return (
-    <div className="h-full flex overflow-hidden">
+    return (
+      <div className="h-full flex overflow-hidden">
       
       {/* OWNER SIDEBAR */}
       <aside className="w-64 bg-slate-900 border-r border-slate-800 flex flex-col justify-between shrink-0">
@@ -1722,15 +2082,8 @@ export default function App() {
           </nav>
         </div>
 
-        {/* Demo reset & Logout */}
-        <div className="p-4 border-t border-slate-800/80 space-y-3">
-          <button 
-            onClick={handleResetDB}
-            className="w-full flex items-center justify-center gap-2 bg-slate-800 hover:bg-slate-700 text-slate-200 font-medium py-2 px-3 rounded-xl text-xs transition-colors cursor-pointer border border-slate-700/60"
-          >
-            <RefreshCw size={12} />
-            <span>Reset Demo Seed Data</span>
-          </button>
+        {/* Logout */}
+        <div className="p-4 border-t border-slate-800/80">
           <button 
             onClick={handleLogout}
             className="w-full flex items-center justify-center gap-2 bg-slate-950 hover:bg-slate-900 text-slate-400 font-medium py-2 px-3 rounded-xl text-xs transition-colors cursor-pointer border border-slate-800"
@@ -1750,7 +2103,7 @@ export default function App() {
               {activeTab === 'dashboard' && 'Dashboard Overview'}
               {activeTab === 'pgs' && 'Property & Room Configurations'}
               {activeTab === 'tenants' && 'Tenant Registers'}
-              {activeTab === 'tracker' && 'Rent Ledger (July 2026)'}
+              {activeTab === 'tracker' && `Rent Ledger (${getCurrentMonthName()})`}
               {activeTab === 'complaints' && 'Maintenance Ticket Desk'}
               {activeTab === 'reports' && 'Business Analytics & Reports'}
               {activeTab === 'ai' && 'AI Assistant Console'}
@@ -1763,7 +2116,7 @@ export default function App() {
           </div>
           <div className="flex items-center gap-4">
             <div className="text-sm font-medium text-slate-400">
-              Today: <span className="text-slate-200">July 6, 2026</span>
+              Today: <span className="text-slate-200">{new Date().toLocaleDateString('en-US', { month: 'long', day: 'numeric', year: 'numeric' })}</span>
             </div>
             <div className="h-8 w-8 bg-slate-800 border border-slate-700 rounded-full flex items-center justify-center text-xs font-bold text-brand-400">
               OP
@@ -2100,6 +2453,22 @@ export default function App() {
                               <h4 className="text-base font-bold text-white">{pg.name}</h4>
                               <p className="text-xs text-slate-400 mt-1">{pg.address}</p>
                             </div>
+                            <div className="flex items-center gap-1.5 shrink-0">
+                              <button 
+                                onClick={() => handleEditPgOpen(pg)}
+                                className="p-1.5 text-slate-400 hover:text-brand-300 bg-slate-900/80 hover:bg-slate-800 rounded-lg transition-colors cursor-pointer border border-slate-800"
+                                title="Edit PG Name & Address"
+                              >
+                                <Edit3 size={14} />
+                              </button>
+                              <button 
+                                onClick={() => handleDeletePg(pg)}
+                                className="p-1.5 text-slate-400 hover:text-rose-400 bg-slate-900/80 hover:bg-slate-800 rounded-lg transition-colors cursor-pointer border border-slate-800"
+                                title="Delete PG Property"
+                              >
+                                <Trash2 size={14} />
+                              </button>
+                            </div>
                           </div>
                           
                           <div className="grid grid-cols-3 gap-2 bg-slate-950/60 p-3 rounded-xl text-center">
@@ -2140,13 +2509,22 @@ export default function App() {
                               return (
                                 <div 
                                   key={room.id || room._id} 
-                                  className={`p-4 rounded-xl border flex flex-col justify-between h-28 transition-all ${
-                                    isFull ? 'bg-rose-500/5 border-rose-500/10' : 'bg-slate-900/40 border-slate-800 hover:border-slate-700'
+                                  className={`p-4 rounded-xl border flex flex-col justify-between h-32 transition-all relative group ${
+                                    isFull ? 'bg-rose-500/5 border-rose-500/10' : 'bg-slate-900/40 border-slate-800 hover:border-brand-500/50'
                                   }`}
                                 >
                                   <div className="flex items-center justify-between">
                                     <span className="text-xs font-bold text-slate-400">Room</span>
-                                    <span className="text-sm font-black text-white">{room.roomNumber}</span>
+                                    <div className="flex items-center gap-1.5">
+                                      <span className="text-sm font-black text-white">{room.roomNumber}</span>
+                                      <button 
+                                        onClick={() => handleEditRoomOpen(room)}
+                                        className="p-1 text-slate-400 hover:text-brand-300 bg-slate-800 hover:bg-slate-700 rounded-md transition-colors cursor-pointer ml-1"
+                                        title="Edit Room Capacity & Details"
+                                      >
+                                        <Edit3 size={12} />
+                                      </button>
+                                    </div>
                                   </div>
                                   <div>
                                     <span className="text-[10px] text-slate-500 font-medium block">Rent: ₹{room.rent}/bed</span>
@@ -2759,7 +3137,70 @@ export default function App() {
         </div>
       )}
 
-      {/* PG MODAL */}
+      {/* EDIT PG MODAL */}
+      {showEditPgModal && editingPg && (
+        <div className="fixed inset-0 bg-black/60 backdrop-blur-sm z-50 flex items-center justify-center p-4">
+          <div className="glass-panel w-full max-w-md p-6 relative">
+            <button onClick={() => { setShowEditPgModal(false); setEditingPg(null); setPgError(''); }} className="absolute top-4 right-4 text-slate-500 hover:text-slate-300"><X size={18} /></button>
+            
+            <div className="flex items-center gap-2 mb-3">
+              <Building2 size={20} className="text-brand-400" />
+              <h3 className="text-base font-bold text-white">Edit PG Property Details</h3>
+            </div>
+
+            {pgError && (
+              <div className="p-3 mb-4 rounded-xl bg-rose-500/20 border border-rose-500/50 text-rose-300 text-xs font-bold flex items-center gap-2 animate-shake">
+                <AlertCircle size={16} className="text-rose-400 shrink-0" />
+                <span>{pgError}</span>
+              </div>
+            )}
+
+            <form onSubmit={handleUpdatePgSubmit} className="space-y-4">
+              <div className="flex flex-col gap-1.5">
+                <label className="text-xs font-semibold text-slate-400">PG Property Name</label>
+                <input 
+                  type="text" 
+                  value={editingPg.name} 
+                  onChange={(e) => setEditingPg(prev => ({ ...prev, name: e.target.value }))} 
+                  required 
+                  placeholder="Green Nest PG" 
+                  className="glass-input text-sm font-bold" 
+                />
+              </div>
+
+              <div className="flex flex-col gap-1.5">
+                <label className="text-xs font-semibold text-slate-400">Address / Location</label>
+                <input 
+                  type="text" 
+                  value={editingPg.address} 
+                  onChange={(e) => setEditingPg(prev => ({ ...prev, address: e.target.value }))} 
+                  required 
+                  placeholder="Address details" 
+                  className="glass-input text-sm" 
+                />
+              </div>
+
+              <div className="flex gap-3 pt-2">
+                <button 
+                  type="button" 
+                  onClick={() => { setShowEditPgModal(false); setEditingPg(null); setPgError(''); }} 
+                  className="w-1/2 bg-slate-800 hover:bg-slate-700 text-slate-300 font-semibold py-2.5 rounded-xl text-xs transition-colors cursor-pointer border border-slate-700/60"
+                >
+                  Cancel
+                </button>
+                <button 
+                  type="submit" 
+                  className="w-1/2 bg-brand-600 hover:bg-brand-700 text-white font-semibold py-2.5 rounded-xl text-xs transition-colors cursor-pointer shadow-lg shadow-brand-500/20"
+                >
+                  Save Changes
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* ADD PG MODAL */}
       {showPgModal && (
         <div className="fixed inset-0 bg-black/60 backdrop-blur-sm z-50 flex items-center justify-center p-4">
           <div className="glass-panel w-full max-w-md p-6 relative">
@@ -2784,28 +3225,168 @@ export default function App() {
       {showRoomModal && (
         <div className="fixed inset-0 bg-black/60 backdrop-blur-sm z-50 flex items-center justify-center p-4">
           <div className="glass-panel w-full max-w-md p-6 relative">
-            <button onClick={() => setShowRoomModal(false)} className="absolute top-4 right-4 text-slate-500 hover:text-slate-300"><X size={18} /></button>
-            <h3 className="text-base font-bold text-white mb-4">Configure New Room</h3>
+            <button onClick={() => { setShowRoomModal(false); setRoomError(''); }} className="absolute top-4 right-4 text-slate-500 hover:text-slate-300"><X size={18} /></button>
+            <h3 className="text-base font-bold text-white mb-3">Configure New Room</h3>
+
+            {roomError && (
+              <div className="p-3 mb-4 rounded-xl bg-rose-500/20 border border-rose-500/50 text-rose-300 text-xs font-bold flex items-center gap-2 animate-shake">
+                <AlertCircle size={16} className="text-rose-400 shrink-0" />
+                <span>{roomError}</span>
+              </div>
+            )}
+
             <form onSubmit={handleAddRoom} className="space-y-4">
               <div className="flex flex-col gap-1.5">
                 <label className="text-xs font-semibold text-slate-400">Select PG</label>
-                <select value={newRoom.pgId} onChange={(e) => setNewRoom(prev => ({ ...prev, pgId: e.target.value }))} required className="glass-input text-sm cursor-pointer">
+                <select value={newRoom.pgId} onChange={(e) => { setRoomError(''); setNewRoom(prev => ({ ...prev, pgId: e.target.value })); }} required className="glass-input text-sm cursor-pointer">
                   {pgs.map(pg => <option key={pg.id || pg._id} value={pg.id || pg._id}>{pg.name}</option>)}
                 </select>
               </div>
               <div className="flex flex-col gap-1.5">
                 <label className="text-xs font-semibold text-slate-400">Room Number</label>
-                <input type="text" value={newRoom.roomNumber} onChange={(e) => setNewRoom(prev => ({ ...prev, roomNumber: e.target.value }))} required placeholder="e.g. 101" className="glass-input text-sm" />
+                <input type="text" value={newRoom.roomNumber} onChange={(e) => { setRoomError(''); setNewRoom(prev => ({ ...prev, roomNumber: e.target.value })); }} required placeholder="e.g. 101" className="glass-input text-sm" />
               </div>
               <div className="flex flex-col gap-1.5">
                 <label className="text-xs font-semibold text-slate-400">Capacity (Beds)</label>
-                <input type="number" min="1" max="10" value={newRoom.capacity} onChange={(e) => setNewRoom(prev => ({ ...prev, capacity: e.target.value }))} required placeholder="e.g. 2" className="glass-input text-sm" />
+                <input type="number" min="1" max="10" value={newRoom.capacity} onChange={(e) => { setRoomError(''); setNewRoom(prev => ({ ...prev, capacity: e.target.value })); }} required placeholder="e.g. 2" className="glass-input text-sm" />
               </div>
               <div className="flex flex-col gap-1.5">
                 <label className="text-xs font-semibold text-slate-400">Rent (per Bed in ₹)</label>
-                <input type="number" value={newRoom.rent} onChange={(e) => setNewRoom(prev => ({ ...prev, rent: e.target.value }))} required placeholder="e.g. 8000" className="glass-input text-sm" />
+                <input type="number" value={newRoom.rent} onChange={(e) => { setRoomError(''); setNewRoom(prev => ({ ...prev, rent: e.target.value })); }} required placeholder="e.g. 8000" className="glass-input text-sm" />
               </div>
               <button type="submit" className="w-full bg-brand-600 hover:bg-brand-700 text-white font-semibold py-2.5 rounded-xl text-xs cursor-pointer">Save Room</button>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* EDIT ROOM MODAL */}
+      {showEditRoomModal && editingRoom && (
+        <div className="fixed inset-0 bg-black/60 backdrop-blur-sm z-50 flex items-center justify-center p-4">
+          <div className="glass-panel w-full max-w-lg p-6 relative">
+            <button 
+              onClick={() => { setShowEditRoomModal(false); setEditingRoom(null); setRoomError(''); }} 
+              className="absolute top-4 right-4 text-slate-500 hover:text-slate-300"
+            >
+              <X size={18} />
+            </button>
+            
+            <div className="flex items-center gap-2 mb-3">
+              <Building2 size={20} className="text-brand-400" />
+              <h3 className="text-base font-bold text-white">Edit Room #{editingRoom.roomNumber} Details</h3>
+            </div>
+
+            {roomError && (
+              <div className="p-3 mb-4 rounded-xl bg-rose-500/20 border border-rose-500/50 text-rose-300 text-xs font-bold flex items-center gap-2 animate-shake">
+                <AlertCircle size={16} className="text-rose-400 shrink-0" />
+                <span>{roomError}</span>
+              </div>
+            )}
+
+            <form onSubmit={handleUpdateRoomSubmit} className="space-y-4">
+              <div className="grid grid-cols-2 gap-4">
+                <div className="flex flex-col gap-1.5">
+                  <label className="text-xs font-semibold text-slate-400">Room Number</label>
+                  <input 
+                    type="text" 
+                    value={editingRoom.roomNumber}
+                    onChange={(e) => setEditingRoom(prev => ({ ...prev, roomNumber: e.target.value }))}
+                    required
+                    placeholder="e.g. 102"
+                    className="glass-input text-sm font-bold"
+                  />
+                </div>
+
+                <div className="flex flex-col gap-1.5">
+                  <label className="text-xs font-semibold text-slate-400">PG Property</label>
+                  <select 
+                    value={editingRoom.pgId}
+                    onChange={(e) => setEditingRoom(prev => ({ ...prev, pgId: e.target.value }))}
+                    required
+                    className="glass-input text-sm cursor-pointer"
+                  >
+                    {pgs.map(p => (
+                      <option key={getIdStr(p)} value={getIdStr(p)}>{p.name}</option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 gap-4">
+                <div className="flex flex-col gap-1.5">
+                  <label className="text-xs font-semibold text-slate-400">Total Bed Capacity</label>
+                  <input 
+                    type="number" 
+                    min="1"
+                    max="20"
+                    value={editingRoom.capacity}
+                    onChange={(e) => setEditingRoom(prev => ({ ...prev, capacity: e.target.value }))}
+                    required
+                    className="glass-input text-sm"
+                  />
+                </div>
+
+                <div className="flex flex-col gap-1.5">
+                  <label className="text-xs font-semibold text-slate-400">Monthly Rent per Bed (₹)</label>
+                  <input 
+                    type="number" 
+                    min="1000"
+                    step="500"
+                    value={editingRoom.rent}
+                    onChange={(e) => setEditingRoom(prev => ({ ...prev, rent: e.target.value }))}
+                    required
+                    className="glass-input text-sm font-mono"
+                  />
+                </div>
+              </div>
+
+              {/* CURRENTLY ASSIGNED TENANTS IN THIS ROOM */}
+              <div className="bg-slate-950/60 p-4 rounded-xl border border-slate-850 space-y-2.5">
+                <div className="flex justify-between items-center">
+                  <span className="text-xs font-bold text-slate-300 flex items-center gap-1.5">
+                    <Users size={14} className="text-brand-400" />
+                    Assigned Room Tenants:
+                  </span>
+                  <span className="text-[10px] font-bold text-slate-400">
+                    {tenants.filter(t => getIdStr(t.roomId) === editingRoom.id).length} Active
+                  </span>
+                </div>
+
+                <div className="space-y-1.5 max-h-32 overflow-y-auto">
+                  {tenants
+                    .filter(t => getIdStr(t.roomId) === editingRoom.id)
+                    .map(t => (
+                      <div key={getIdStr(t)} className="flex justify-between items-center text-xs p-2 bg-slate-900 border border-slate-800 rounded-lg">
+                        <div>
+                          <span className="font-bold text-white block">{t.name}</span>
+                          <span className="text-[10px] text-slate-400 font-mono">{t.phone}</span>
+                        </div>
+                        <span className="text-[10px] bg-slate-800 text-slate-300 px-2 py-0.5 rounded font-mono">
+                          Joined {t.joiningDate}
+                        </span>
+                      </div>
+                    ))}
+                  {tenants.filter(t => getIdStr(t.roomId) === editingRoom.id).length === 0 && (
+                    <p className="text-xs text-slate-500 italic text-center py-2">No tenants currently assigned to this room.</p>
+                  )}
+                </div>
+              </div>
+
+              <div className="flex gap-3 pt-2">
+                <button 
+                  type="button"
+                  onClick={() => { setShowEditRoomModal(false); setEditingRoom(null); }}
+                  className="w-1/2 bg-slate-800 hover:bg-slate-700 text-slate-300 font-semibold py-2.5 rounded-xl text-xs transition-colors cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button 
+                  type="submit" 
+                  className="w-1/2 bg-brand-600 hover:bg-brand-700 text-white font-semibold py-2.5 rounded-xl text-xs transition-colors cursor-pointer shadow-lg shadow-brand-500/20"
+                >
+                  Save Changes
+                </button>
+              </div>
             </form>
           </div>
         </div>
@@ -2815,8 +3396,16 @@ export default function App() {
       {showTenantModal && (
         <div className="fixed inset-0 bg-black/60 backdrop-blur-sm z-50 flex items-center justify-center p-4">
           <div className="glass-panel w-full max-w-xl p-6 relative max-h-[90vh] overflow-y-auto">
-            <button onClick={() => setShowTenantModal(false)} className="absolute top-4 right-4 text-slate-500 hover:text-slate-300"><X size={18} /></button>
+            <button onClick={() => { setShowTenantModal(false); setTenantError(''); }} className="absolute top-4 right-4 text-slate-500 hover:text-slate-300"><X size={18} /></button>
             <h3 className="text-base font-bold text-white mb-4">Register Tenant</h3>
+            
+            {tenantError && (
+              <div className="p-3 mb-4 rounded-xl bg-rose-500/20 border border-rose-500/50 text-rose-300 text-xs font-bold flex items-center gap-2 animate-shake">
+                <AlertCircle size={16} className="text-rose-400 shrink-0" />
+                <span>{tenantError}</span>
+              </div>
+            )}
+
             <form onSubmit={handleAddTenant} className="space-y-4">
               <div className="grid grid-cols-2 gap-4">
                 <div className="flex flex-col gap-1.5">
@@ -2945,6 +3534,198 @@ export default function App() {
         </div>
       )}
 
+      {/* FIRST TIME LOGIN - SET PASSWORD MODAL */}
+      {(showSetPasswordModal || (session && session.user && session.user.isPasswordSet === false)) && (
+        <div className="fixed inset-0 bg-slate-950/90 backdrop-blur-md z-[9000] flex items-center justify-center p-4">
+          <div className="glass-panel w-full max-w-md p-6 relative border-2 border-brand-500/50 shadow-2xl">
+            <button 
+              onClick={() => setShowSetPasswordModal(false)} 
+              className="absolute top-4 right-4 text-slate-500 hover:text-slate-300 cursor-pointer"
+            >
+              <X size={18} />
+            </button>
+            <div className="flex items-center gap-3 mb-3">
+              <div className="h-10 w-10 bg-brand-600/20 border border-brand-500/40 rounded-xl flex items-center justify-center text-brand-400">
+                <KeyRound size={20} />
+              </div>
+              <div>
+                <h3 className="text-base font-extrabold text-white">First Time Login - Set Your Password</h3>
+                <p className="text-xs text-slate-400">Welcome, {session.user.name}!</p>
+              </div>
+            </div>
+
+            <p className="text-xs text-slate-400 mb-4 leading-relaxed">
+              Your tenant account was created with a default password. Please set a custom password to secure your account and access your dashboard.
+            </p>
+
+            {passError && (
+              <div className="mb-4 p-3 bg-rose-500/20 border border-rose-500/50 rounded-xl flex items-center gap-2 text-rose-300 text-xs font-bold animate-shake">
+                <AlertCircle size={16} className="text-rose-400 shrink-0" />
+                <span>{passError}</span>
+              </div>
+            )}
+
+            <form onSubmit={handleSetPasswordSubmit} className="space-y-4">
+              <div className="flex flex-col gap-1.5">
+                <label className="text-xs font-semibold text-slate-400">New Password</label>
+                <div className="relative">
+                  <Lock size={16} className="absolute left-3.5 top-1/2 -translate-y-1/2 text-slate-400 z-10" />
+                  <input 
+                    type="password"
+                    value={newPassInput}
+                    onChange={(e) => setNewPassInput(e.target.value)}
+                    required
+                    minLength={4}
+                    placeholder="Enter new password (min 4 chars)"
+                    className="glass-input-icon text-sm w-full font-medium"
+                  />
+                </div>
+              </div>
+
+              <div className="flex flex-col gap-1.5">
+                <label className="text-xs font-semibold text-slate-400">Confirm New Password</label>
+                <div className="relative">
+                  <Lock size={16} className="absolute left-3.5 top-1/2 -translate-y-1/2 text-slate-400 z-10" />
+                  <input 
+                    type="password"
+                    value={confirmPassInput}
+                    onChange={(e) => setConfirmPassInput(e.target.value)}
+                    required
+                    minLength={4}
+                    placeholder="Re-enter new password"
+                    className="glass-input-icon text-sm w-full font-medium"
+                  />
+                </div>
+              </div>
+
+              <button 
+                type="submit"
+                disabled={passSubmitting}
+                className="w-full bg-brand-600 hover:bg-brand-700 text-white font-semibold py-3 rounded-xl text-xs transition-colors cursor-pointer flex items-center justify-center gap-2 shadow-lg shadow-brand-500/20 disabled:opacity-50 mt-2"
+              >
+                <span>{passSubmitting ? 'Updating Password...' : 'Set Password & Continue'}</span>
+                <ArrowRight size={15} />
+              </button>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* GLOBAL HIGH-PRIORITY TOAST ON TOP OF ALL MODALS */}
+      {toast && (
+        <div className={`fixed bottom-6 right-6 z-[9999] px-5 py-3.5 rounded-2xl border-2 shadow-2xl flex items-center gap-3 animate-slide-in backdrop-blur-md ${
+          toast.type === 'error' 
+            ? 'bg-slate-900/95 border-rose-500 text-rose-200 shadow-rose-500/30' 
+            : 'bg-slate-900/95 border-emerald-500 text-emerald-200 shadow-emerald-500/30'
+        }`}>
+          {toast.type === 'error' ? <AlertCircle size={20} className="text-rose-400 shrink-0" /> : <CheckCircle size={20} className="text-emerald-400 shrink-0" />}
+          <span className="text-xs font-bold tracking-wide">{toast.message}</span>
+        </div>
+      )}
+
+      </div>
+    );
+  }
+
+  // Fallback -> Always return Sign In Screen
+  return (
+    <div className="min-h-screen flex items-center justify-center p-6 relative overflow-hidden bg-slate-950">
+      {/* Glow Spheres */}
+      <div className="absolute top-[-10%] left-[-10%] h-[50vh] w-[50vh] bg-indigo-600/10 rounded-full blur-3xl"></div>
+      <div className="absolute bottom-[-10%] right-[-10%] h-[50vh] w-[50vh] bg-brand-600/10 rounded-full blur-3xl"></div>
+      
+      <div className="w-full max-w-5xl grid grid-cols-1 md:grid-cols-12 gap-8 z-10">
+        {/* Brand Introduction */}
+        <div className="md:col-span-6 flex flex-col justify-center space-y-6 text-left">
+          <div className="flex items-center gap-3">
+            <div className="h-12 w-12 bg-brand-600 rounded-xl flex items-center justify-center shadow-lg shadow-brand-500/20">
+              <span className="text-2xl font-bold text-white">⚡</span>
+            </div>
+            <h1 className="text-3xl font-extrabold text-white tracking-wider glow-text">PGFlow</h1>
+          </div>
+          
+          <h2 className="text-4xl font-black text-white leading-tight">
+            Digitize & Automate your PG business operations.
+          </h2>
+          <p className="text-slate-400 text-sm max-w-md leading-relaxed">
+            Ditch paper ledgers and chaotic chats. Track rent clearances, receive UPI screenshots, review transactions, manage maintenance tickets, and consult our Gemini AI Copilot all in one hub.
+          </p>
+        </div>
+
+        {/* Login Interface Panel */}
+        <div className="md:col-span-6 flex flex-col">
+          <div className="glass-panel p-8 w-full flex flex-col justify-between">
+            {/* Sign In Header */}
+            <div>
+              <div className="flex items-center gap-2 mb-2">
+                <Lock size={18} className="text-brand-400" />
+                <h3 className="text-lg font-bold text-white">Portal Sign In</h3>
+              </div>
+              <p className="text-xs text-slate-500 mb-6">
+                Sign in using your 10-digit registered phone number (or owner email) and password.
+              </p>
+
+              {authError && (
+                <div className="mb-4 p-3 bg-rose-500/10 border border-rose-500/30 rounded-xl flex items-center gap-2 text-rose-400 text-xs">
+                  <AlertCircle size={15} className="shrink-0" />
+                  <span>{authError}</span>
+                </div>
+              )}
+
+              <form onSubmit={handleAuthSubmit} className="space-y-4">
+                <div className="flex flex-col gap-1.5">
+                  <label className="text-[10px] font-bold text-slate-400 uppercase tracking-wider">Phone Number / Account ID</label>
+                  <div className="relative">
+                    <Phone size={16} className="absolute left-3.5 top-1/2 -translate-y-1/2 text-slate-400 z-10" />
+                    <input 
+                      type="text"
+                      value={authEmail}
+                      onChange={(e) => setAuthEmail(e.target.value)}
+                      required
+                      placeholder="e.g. 9765976597 or 9876543210"
+                      className="glass-input-icon text-sm w-full font-medium"
+                    />
+                  </div>
+                </div>
+
+                <div className="flex flex-col gap-1.5">
+                  <label className="text-[10px] font-bold text-slate-400 uppercase tracking-wider">Password</label>
+                  <div className="relative">
+                    <Lock size={16} className="absolute left-3.5 top-1/2 -translate-y-1/2 text-slate-400 z-10" />
+                    <input 
+                      type="password"
+                      value={authPassword}
+                      onChange={(e) => setAuthPassword(e.target.value)}
+                      required
+                      placeholder="••••••••"
+                      className="glass-input-icon text-sm w-full"
+                    />
+                  </div>
+                </div>
+
+                <button 
+                  type="submit" 
+                  disabled={authSubmitting}
+                  className="w-full bg-brand-600 hover:bg-brand-700 text-white font-semibold py-3 rounded-xl text-sm transition-colors cursor-pointer flex items-center justify-center gap-2 shadow-lg shadow-brand-600/20 disabled:opacity-50"
+                >
+                  <span>{authSubmitting ? 'Authenticating...' : 'Sign In'}</span>
+                  <ArrowRight size={15} />
+                </button>
+              </form>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      {/* Toast */}
+      {toast && (
+        <div className={`fixed bottom-6 right-6 z-50 px-4 py-3 rounded-xl border shadow-lg flex items-center gap-2 animate-slide-in ${
+          toast.type === 'error' ? 'bg-rose-500/10 border-rose-500/30 text-rose-400' : 'bg-emerald-500/10 border-emerald-500/30 text-emerald-400'
+        }`}>
+          {toast.type === 'error' ? <AlertCircle size={16} /> : <CheckCircle size={16} />}
+          <span className="text-xs font-bold">{toast.message}</span>
+        </div>
+      )}
     </div>
   );
 }
